@@ -3,16 +3,16 @@ import torch.nn as nn
 from torch.nn import functional as F
 
 # hyperparameters
-batch_size = 64 # how many independent sequences will we process in parallel?
-block_size = 256 # what is the maximum context length for predictions?
-max_iters = 5000
-eval_interval = 300
+batch_size = 16 # how many independent sequences will we process in parallel?
+block_size = 64 # what is the maximum context length for predictions?
+max_iters = 10
+eval_interval = 5
 learning_rate = 3e-4
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
+device = 'cpu'
 eval_iters = 200
-n_embd = 384 # size of the embedding vector for each token 
-n_head = 6 # number of heads in the multi-head attention
-n_layer = 6 # number of transformer blocks
+n_embd = 128 # size of the embedding vector for each token 
+n_head = 4 # number of heads in the multi-head attention
+n_layer = 2 # number of transformer blocks
 dropout = 0.2
 # ------------
 
@@ -67,14 +67,14 @@ class Head(nn.Module):
         self.key = nn.Linear(n_embd, head_size, bias=False)
         self.query = nn.Linear(n_embd, head_size, bias=False)
         self.value = nn.Linear(n_embd, head_size, bias=False)
-        self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size))) # This is not a paramete => not trainnable, but a buffer that will be part of the model's state
+        self.register_buffer('tril', torch.tril(torch.ones(block_size, block_size))) # This is not a parameter => not trainnable, but a buffer that will be part of the model's state
 
         self.dropout = nn.Dropout(dropout) # dropout layer for regularization
     def forward(self, x):
         B, T, C = x.shape
         k = self.key(x) # (B, T, head_size)
         q = self.query(x) # (B, T, head_size)
-        wei = q @ k.transpose(-2, -1)* C**-0.5 # (B, T, T)
+        wei = q @ k.transpose(-2, -1)* k.shape[-1]**-0.5 # (B, T, T)
         wei = wei.masked_fill(self.tril[:T, :T] == 0, float('-inf')) # (B, T, T)
         wei = F.softmax(wei, dim=-1) # (B, T, T)
         wei = self.dropout(wei) # apply dropout to the attention weights
@@ -82,12 +82,60 @@ class Head(nn.Module):
         out = wei @ v # (B, T, head_size)
         return out
 
+
+class CachedHead(nn.Module):
+  """One head of self-attention with KV caching and sliding-window eviction."""
+
+  def __init__(self, head_size, block_size):
+    super().__init__()
+    self.block_size = block_size
+    self.key = nn.Linear(n_embd, head_size, bias=False)
+    self.query = nn.Linear(n_embd, head_size, bias=False)
+    self.value = nn.Linear(n_embd, head_size, bias=False)
+    self.register_buffer("tril", torch.tril(torch.ones(block_size, block_size)))
+    self.dropout = nn.Dropout(dropout)
+
+  def forward(self, x, past_kv=None):
+    B, T_q, C = x.shape
+
+    # 1. Project only incoming tokens (Q is not cached; K and V are)
+    q = self.query(x)  # (B, T_q, head_size)
+    k = self.key(x)  # (B, T_q, head_size)
+    v = self.value(x)  # (B, T_q, head_size)
+
+    # 2. Append to existing KV cache if present
+    if past_kv is not None:
+      prev_k, prev_v = past_kv
+      k = torch.cat([prev_k, k], dim=1)
+      v = torch.cat([prev_v, v], dim=1)
+
+    # 3. Sliding-window eviction: keep only the most recent block_size tokens
+    if k.shape[1] > self.block_size:
+      k = k[:, -self.block_size :, :]
+      v = v[:, -self.block_size :, :]
+
+    T_k = k.shape[1]
+
+    # 4. Attention scores: (B, T_q, head_size) @ (B, head_size, T_k) -> (B, T_q, T_k)
+    wei = q @ k.transpose(-2, -1) * (k.shape[-1] ** -0.5)
+
+    # 5. Causal mask only needed when T_q > 1 (prefill / chunked prefill)
+    if T_q > 1:
+      mask = self.tril[T_k - T_q : T_k, :T_k] == 0
+      wei = wei.masked_fill(mask, float("-inf"))
+
+    wei = F.softmax(wei, dim=-1)
+    wei = self.dropout(wei)
+
+    out = wei @ v  # (B, T_q, head_size)
+    return out, (k, v)
+
 class MultiHeadAttention(nn.Module):
     """ Multiple heads of self-attention in parallel """
     def __init__(self, num_heads, head_size):
         super().__init__()
         self.heads = nn.ModuleList([Head(head_size) for _ in range(num_heads)])
-        self.proj = nn.Linear(n_embd,n_embd) # here is the special case when n_embdd = num_heads * head_size so the proj layer is not needed, but we keep it for consistency and flexibility
+        self.proj = nn.Linear(num_heads * head_size, n_embd) # here is the special case when n_embdd = num_heads * head_size so the proj layer is not needed, but we keep it for consistency and flexibility
         self.dropout = nn.Dropout(dropout)
     def forward(self, x):
         out = torch.cat([h(x) for h in self.heads], dim=-1) # (B, T, n_heads * head_size)
@@ -174,28 +222,39 @@ class BigramLanguageModel(nn.Module):
             idx = torch.cat((idx, idx_next), dim=1) # (B, T+1)
         return idx
 
-model = BigramLanguageModel()
-m = model.to(device)
+if __name__ == '__main__':
+    model = BigramLanguageModel()
+    m = model.to(device)
 
-# create a PyTorch optimizer
-optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
+    # create a PyTorch optimizer
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
 
-for iter in range(max_iters):
+    print("Starting training...", flush=True)
+    for iter in range(5):
+        if iter % 1 == 0:
+            print(f"Estimating loss at step {iter}...", flush=True)
+            losses = estimate_loss()
+            print(f"step {iter}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}", flush=True)
 
-    # every once in a while evaluate the loss on train and val sets
-    if iter % eval_interval == 0:
-        losses = estimate_loss()
-        print(f"step {iter}: train loss {losses['train']:.4f}, val loss {losses['val']:.4f}")
+        xb, yb = get_batch('train')
+        logits, loss = model(xb, yb)
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        optimizer.step()
+        print(f"Finished step {iter}, loss={loss.item():.4f}", flush=True)
 
-    # sample a batch of data
-    xb, yb = get_batch('train')
+    context = torch.zeros((1, 1), dtype=torch.long, device=device)
+    print(decode(m.generate(context, max_new_tokens=100)[0].tolist()), flush=True)
 
-    # evaluate the loss
-    logits, loss = model(xb, yb)
-    optimizer.zero_grad(set_to_none=True)
-    loss.backward()
-    optimizer.step()
+    # Quick smoke test: prefill (5 tokens) -> decode (4 tokens, triggering eviction past block_size=8)
+    # torch.manual_seed(0)
+    # head = CachedHead(head_size=16, block_size=block_size)
 
-# generate from the model
-context = torch.zeros((1, 1), dtype=torch.long, device=device)
-print(decode(m.generate(context, max_new_tokens=500)[0].tolist()))
+    # x_prefill = torch.randn(1, 5, n_embd)
+    # out_prefill, kv = head(x_prefill, past_kv=None)
+    # print("Prefill out:", out_prefill.shape, "KV len:", kv[0].shape[1])
+
+    # for step in range(4):
+    #     x_step = torch.randn(1, 1, n_embd)
+    #     out_step, kv = head(x_step, past_kv=kv)
+    #     print(f"Step {step + 1
